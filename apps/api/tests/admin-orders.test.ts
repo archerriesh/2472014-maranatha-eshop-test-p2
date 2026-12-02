@@ -91,6 +91,16 @@ describe("POST /api/admin/orders/:id/approve", () => {
       [p.id]
     );
     expect(after!.stock).toBe(p.stock - 2);
+
+    const [[codeRow]] = await pool.query<[{ code: string }[]]>(
+      "SELECT code FROM orders WHERE id = ?",
+      [orderId]
+    );
+    const pubRes = await app.request(`/api/orders/${codeRow!.code}`);
+    expect(pubRes.status).toBe(200);
+    const pubBody = (await pubRes.json()) as { createdAt: string; paidAt: string | null };
+    expect(pubBody.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(pubBody.paidAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
   });
 
   test("second approve -> 409 INVALID_STATE, stock unchanged", async () => {

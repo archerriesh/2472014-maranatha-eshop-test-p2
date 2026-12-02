@@ -148,6 +148,51 @@ describe("admin products CRUD", () => {
     });
     expect(res404.status).toBe(404);
   });
+
+  test("update active product reflects new values in public list, then archive hides it", async () => {
+    const app = buildApp({ pool, env, uploads: createS3Presigner(env) });
+    const created = (await (
+      await app.request("/api/admin/products", {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie },
+        body: JSON.stringify({
+          name: "Produk Awal",
+          description: "awal",
+          price: 50000,
+          stock: 10,
+          imageUrl: "https://images.unsplash.com/photo-awal?w=800",
+        }),
+      })
+    ).json()) as { id: number };
+
+    const updateRes = await app.request(`/api/admin/products/${created.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ name: "Produk Baru", price: 95000, stock: 20 }),
+    });
+    expect(updateRes.status).toBe(200);
+
+    const publicAfterUpdate = (await (await app.request("/api/products")).json()) as {
+      items: { id: number; name: string; price: number; stock: number }[];
+    };
+    const found = publicAfterUpdate.items.find((p) => p.id === created.id);
+    expect(found).toBeDefined();
+    expect(found!.name).toBe("Produk Baru");
+    expect(found!.price).toBe(95000);
+    expect(found!.stock).toBe(20);
+
+    const archiveRes = await app.request(`/api/admin/products/${created.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ isActive: false }),
+    });
+    expect(archiveRes.status).toBe(200);
+
+    const publicAfterArchive = (await (await app.request("/api/products")).json()) as {
+      items: { id: number }[];
+    };
+    expect(publicAfterArchive.items.some((p) => p.id === created.id)).toBe(false);
+  });
 });
 
 describe("POST /api/admin/uploads/presign", () => {

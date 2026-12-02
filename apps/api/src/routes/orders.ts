@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { eq, inArray } from "drizzle-orm";
+import type { MySql2Database } from "drizzle-orm/mysql2";
 import { drizzle } from "drizzle-orm/mysql2";
 import * as schema from "../db/schema";
 import type { AppDeps } from "./products";
@@ -9,6 +10,47 @@ import { memberIdFromCookie } from "../lib/member-session";
 import { createOrderSchema } from "shared";
 
 type OrderItem = { productName: string; unitPrice: number; qty: number; lineTotal: number };
+
+export async function insertOrderWithRetry(
+  db: MySql2Database<typeof schema>,
+  orderData: Omit<typeof schema.orders.$inferInsert, "code">,
+  lineItems: OrderItem[],
+  nextCode: () => string = generateOrderCode
+): Promise<string | undefined> {
+  // insert dengan retry kode unik
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const [result] = await db.insert(schema.orders).values({
+        ...orderData,
+        code: nextCode(),
+      });
+      const orderId = result.insertId;
+      await db.insert(schema.orderItems).values(
+        lineItems.map((li) => ({
+          orderId,
+          productId: null,
+          ...li,
+        }))
+      );
+      // ambil kembali kode yang benar-benar tersimpan (retry bisa ganti kode)
+      const [row] = await db
+        .select({ code: schema.orders.code })
+        .from(schema.orders)
+        .where(eq(schema.orders.id, orderId))
+        .limit(1);
+      return row?.code;
+    } catch (e) {
+      const cause = (e as { cause?: { code?: string } })?.cause;
+      const isDup =
+        String(e).includes("ER_DUP_ENTRY") ||
+        cause?.code === "ER_DUP_ENTRY" ||
+        String(cause ?? "").includes("ER_DUP_ENTRY");
+      if (isDup && attempt < 2) continue; // kode tabrakan, coba lagi
+      throw e;
+    }
+  }
+  return undefined;
+}
 
 export function orderRoutes(deps: AppDeps): Hono {
   const db = drizzle(deps.pool, { schema, mode: "default" });
@@ -59,43 +101,23 @@ export function orderRoutes(deps: AppDeps): Hono {
     const shippingFee = deps.env.shippingFlatFee;
     const memberId = memberIdFromCookie(c, deps.env);
 
-    // insert dengan retry kode unik
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const [result] = await db
-          .insert(schema.orders)
-          .values({
-            code: generateOrderCode(),
-            memberId: memberId ?? null,
-            customerName: input.customerName,
-            customerEmail: input.customerEmail,
-            customerPhone: input.customerPhone,
-            shippingAddress: input.shippingAddress,
-            subtotal,
-            shippingFee,
-            total: subtotal + shippingFee,
-            status: "pending",
-          });
-        const orderId = result.insertId;
-        await db.insert(schema.orderItems).values(
-          lineItems.map((li) => ({
-            orderId,
-            productId: null,
-            ...li,
-          }))
-        );
-        // ambil kembali kode yang benar-benar tersimpan (retry bisa ganti kode)
-        const [row] = await db
-          .select({ code: schema.orders.code })
-          .from(schema.orders)
-          .where(eq(schema.orders.id, orderId))
-          .limit(1);
-        return c.json({ code: row?.code }, 201);
-      } catch (e) {
-        const msg = String(e);
-        if (msg.includes("ER_DUP_ENTRY") && attempt < 2) continue; // kode tabrakan, coba lagi
-        throw e;
-      }
+    const code = await insertOrderWithRetry(
+      db,
+      {
+        memberId: memberId ?? null,
+        customerName: input.customerName,
+        customerEmail: input.customerEmail,
+        customerPhone: input.customerPhone,
+        shippingAddress: input.shippingAddress,
+        subtotal,
+        shippingFee,
+        total: subtotal + shippingFee,
+        status: "pending",
+      },
+      lineItems
+    );
+    if (code) {
+      return c.json({ code }, 201);
     }
     return c.json({ error: "INTERNAL" }, 500);
   });

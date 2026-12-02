@@ -4,6 +4,9 @@ import { createPool } from "mysql2/promise";
 import { setupTestDb, getTestPool, teardownTestDb, resetToSeed } from "./setup";
 import { buildApp } from "../src/app";
 import { memberToken, MEMBER_COOKIE } from "../src/lib/member-session";
+import { drizzle } from "drizzle-orm/mysql2";
+import * as schema from "../src/db/schema";
+import { insertOrderWithRetry } from "../src/routes/orders";
 import type { Env } from "../src/env";
 
 let pool: ReturnType<typeof getTestPool>;
@@ -196,5 +199,101 @@ describe("POST /api/orders", () => {
     const app = buildApp({ pool, env });
     const res = await app.request("/api/orders/ORD-UNKNOWNX");
     expect(res.status).toBe(404);
+  });
+
+  test("guest order stores member_id null and returns ISO createdAt with paidAt null", async () => {
+    const app = buildApp({ pool, env });
+    const products = await getProducts();
+    const res = await app.request("/api/orders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...validCustomer,
+        items: [{ productId: products[0]!.id, qty: 1 }],
+      }),
+    });
+    expect(res.status).toBe(201);
+    const { code } = (await res.json()) as { code: string };
+
+    const [rows] = await pool.query<{ member_id: number | null }[]>(
+      "SELECT member_id FROM orders WHERE code = ?",
+      [code]
+    );
+    expect(rows[0]!.member_id).toBeNull();
+
+    const lookup = await app.request(`/api/orders/${code}`);
+    const order = (await lookup.json()) as { createdAt: string; paidAt: string | null };
+    expect(order.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(order.paidAt).toBeNull();
+  });
+
+  test("edge cases: qty 99 accepted, qty 100 and non-positive productId -> 400 VALIDATION", async () => {
+    const app = buildApp({ pool, env });
+    const products = await getProducts();
+    const p = products[0]!;
+    await pool.query("UPDATE products SET stock = 150 WHERE id = ?", [p.id]);
+
+    const ok99 = await app.request("/api/orders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...validCustomer,
+        items: [{ productId: p.id, qty: 99 }],
+      }),
+    });
+    expect(ok99.status).toBe(201);
+
+    await resetToSeed();
+
+    for (const badItem of [
+      { productId: p.id, qty: 100 },
+      { productId: 0, qty: 1 },
+      { productId: -5, qty: 1 },
+    ]) {
+      const badRes = await app.request("/api/orders", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...validCustomer,
+          items: [badItem],
+        }),
+      });
+      expect(badRes.status).toBe(400);
+      expect(((await badRes.json()) as { error: string }).error).toBe("VALIDATION");
+    }
+  });
+
+  test("order code collision (ER_DUP_ENTRY) retries and succeeds with next code", async () => {
+    await resetToSeed();
+    const db = drizzle(pool, { schema, mode: "default" });
+    const existingCode = "ORD-COLLIDE1";
+    const retryCode = "ORD-RETRY002";
+
+    await pool.query(
+      "INSERT INTO orders (code, customer_name, customer_email, customer_phone, shipping_address, subtotal, shipping_fee, total, status) VALUES (?, 'Seed', 'seed@x.co', '08123', 'Jl Test No 1', 1000, 0, 1000, 'pending')",
+      [existingCode]
+    );
+
+    const sequence = [existingCode, retryCode];
+    let idx = 0;
+    const savedCode = await insertOrderWithRetry(
+      db,
+      {
+        memberId: null,
+        customerName: validCustomer.customerName,
+        customerEmail: validCustomer.customerEmail,
+        customerPhone: validCustomer.customerPhone,
+        shippingAddress: validCustomer.shippingAddress,
+        subtotal: 85000,
+        shippingFee: env.shippingFlatFee,
+        total: 85000 + env.shippingFlatFee,
+        status: "pending",
+      },
+      [{ productName: "Kaos", unitPrice: 85000, qty: 1, lineTotal: 85000 }],
+      () => sequence[idx++]!
+    );
+
+    expect(savedCode).toBe(retryCode);
+    expect(idx).toBe(2);
   });
 });
