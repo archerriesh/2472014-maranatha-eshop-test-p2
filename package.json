@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "bun run --filter '*' dev",
     "build": "bun run --filter '*' build",
+    "typecheck": "bun run --filter api typecheck",
     "test": "bun test apps/api/tests",
     "db:migrate": "bun run --filter api db:migrate",
     "db:seed": "bun run --filter api db:seed"
